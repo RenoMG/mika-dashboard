@@ -1,0 +1,375 @@
+From 5991da8a9bda99458a2573c41629a895dbfae97d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 21:32:25 +0000
+Subject: [PATCH] Add opt-in telemetry for the Mika Control Room dashboard
+
+Set MIKA_TELEMETRY_FILE and each shard writes command names, outcomes,
+durations, and connection states (gateway, MongoDB main and cache,
+AniList, Kitsu) to a JSON file every 15 seconds. No user ids, server
+ids, options, or message content. Off when unset; opens no ports.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_013BVxvKuqF9k2pbFu3eUC9E
+---
+ .env.example                    |   8 +++
+ .gitignore                      |   3 +
+ src/anime/client.js             |   7 ++
+ src/bot.js                      |   1 +
+ src/events/interactionCreate.js |   6 ++
+ src/events/ready.js             |   2 +
+ src/telemetry/index.js          | 120 ++++++++++++++++++++++++++++++++
+ test/telemetry.test.js          |  66 ++++++++++++++++++
+ 8 files changed, 213 insertions(+)
+ create mode 100644 src/telemetry/index.js
+ create mode 100644 test/telemetry.test.js
+
+diff --git a/.env.example b/.env.example
+index 7eeffcc..75a4757 100644
+--- a/.env.example
++++ b/.env.example
+@@ -44,3 +44,11 @@ MIKAICON=
+ 
+ # /meme uses public meme-api.com and Reddit JSON. No API key.
+ # /guess uses AniList and Shikimori. No API key.
++
++# Optional. Writes command and connection telemetry for the Mika Control Room
++# dashboard to this file every 15 seconds. Leave unset to turn it off. It holds
++# command names, outcomes, durations, and connection states only: no user ids,
++# server ids, or message content. Extra shards write NAME.shardN.json beside it.
++# A relative path is inside the Mika folder (git ignores telemetry*.json).
++# Example: MIKA_TELEMETRY_FILE=telemetry.json
++MIKA_TELEMETRY_FILE=
+diff --git a/.gitignore b/.gitignore
+index 3bd5eb4..b4753a5 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -27,3 +27,6 @@ id_ed25519.*
+ 
+ # Stray Python wheels and build output.
+ *.whl
++
++# Dashboard telemetry written when MIKA_TELEMETRY_FILE is set.
++telemetry*.json
+diff --git a/src/anime/client.js b/src/anime/client.js
+index c55fd43..a5ae2b4 100644
+--- a/src/anime/client.js
++++ b/src/anime/client.js
+@@ -1,5 +1,6 @@
+ const { readJson, withSignal } = require('../utils/http');
+ const { redact } = require('../utils/redact');
++const { recordProvider } = require('../telemetry');
+ const {
+     CACHE_OP_MS,
+     DETAIL_TTL_MS,
+@@ -779,6 +780,7 @@ function createClient({
+         const timeoutMs = Number.isFinite(requestOptions.timeoutMs) ? requestOptions.timeoutMs : 8000;
+         if (signal?.aborted || timeoutMs <= 0 || limit.waitMs() >= timeoutMs) return null;
+         const linked = controlSignal(signal, timeoutMs);
++        const started = Date.now();
+         try {
+             const response = await limit.schedule(() => fetchImpl(ANILIST_URL, {
+                 method: 'POST',
+@@ -786,6 +788,7 @@ function createClient({
+                 body: JSON.stringify({ query, variables }), signal: linked.signal,
+             }), { signal: linked.signal });
+             if (!response) return null;
++            recordProvider('AniList', response.status < 500 && response.status !== 429, Date.now() - started);
+             if (trace) {
+                 trace.anilistStatus = response.status;
+                 trace.rateLimitRemaining = headerValue(response, 'x-ratelimit-remaining');
+@@ -806,6 +809,8 @@ function createClient({
+             }
+             return await readJson(response, linked.signal);
+         } catch (error) {
++            // A caller that cancelled (a user who kept typing) says nothing about AniList.
++            if (!signal?.aborted) recordProvider('AniList', false, Date.now() - started);
+             if (!isAbort(error)) console.error(redact(error));
+             return null;
+         } finally { linked.cancel(); }
+@@ -828,6 +833,7 @@ function createClient({
+                 trace.kitsuMs = Date.now() - started;
+                 trace.kitsuStatus = response ? response.status : 0;
+             }
++            if (response) recordProvider('Kitsu', response.status < 500 && response.status !== 429, Date.now() - started);
+             if (response?.status === 429) kitsuLimit.noteRetryAfter(retryAfterMs(response, now()));
+             if (!response || response.status !== 200) {
+                 await response?.body?.cancel?.();
+@@ -835,6 +841,7 @@ function createClient({
+             }
+             return await readJson(response, linked.signal);
+         } catch (error) {
++            if (!requestOptions.signal?.aborted) recordProvider('Kitsu', false, Date.now() - started);
+             if (trace) {
+                 trace.kitsuMs = Date.now() - started;
+                 trace.kitsuStatus = 0;
+diff --git a/src/bot.js b/src/bot.js
+index ce97cd4..8e065b0 100644
+--- a/src/bot.js
++++ b/src/bot.js
+@@ -63,6 +63,7 @@ async function shutdown() {
+   closing = true;
+   client.stopMutes?.();
+   client.stopGuessPool?.();
++  client.stopTelemetry?.();
+   require('./guess/scheduler').stopAll();
+   require('./blog/watcher').stopBlogWatcher();
+   require('./news/watcher').stopNewsWatcher();
+diff --git a/src/events/interactionCreate.js b/src/events/interactionCreate.js
+index ded18d8..17ba554 100644
+--- a/src/events/interactionCreate.js
++++ b/src/events/interactionCreate.js
+@@ -24,6 +24,7 @@ const {
+ const { isWarnModal, handleWarnModal } = require('../commands/moderation/apps');
+ 
+ const { GENERIC_ERROR, STALE_EDIT } = require('../utils/messages');
++const telemetry = require('../telemetry');
+ 
+ 
+ function isKind(interaction, method) {
+@@ -156,6 +157,8 @@ module.exports = {
+ 
+         if (!command) return;
+ 
++        const started = Date.now();
++        let ok = true;
+         try {
+             const invokerPerms = command.permissions;
+             // An explicit botPermissions list (even an empty one) replaces the invoker's list.
+@@ -209,6 +212,7 @@ module.exports = {
+ 
+             await command.execute(interaction, client);
+         } catch (error) {
++            ok = false;
+             console.error(redact(error));
+             if (error?.name === 'VersionError') {
+                 await finish(interaction, { content: STALE_EDIT, flags: MessageFlags.Ephemeral });
+@@ -219,6 +223,8 @@ module.exports = {
+             } catch (replyFailure) {
+                 if (!isQuietError(replyFailure)) console.error(redact(replyFailure));
+             }
++        } finally {
++            telemetry.recordCommand(telemetry.commandName(interaction), ok, Date.now() - started);
+         }
+     },
+ };
+diff --git a/src/events/ready.js b/src/events/ready.js
+index 9b3760b..b7009e7 100644
+--- a/src/events/ready.js
++++ b/src/events/ready.js
+@@ -5,6 +5,7 @@ const { startBlogWatcher } = require('../blog/watcher');
+ const { startNewsWatcher } = require('../news/watcher');
+ const { startReleaseWatcher } = require('../releases/watcher');
+ const { startWeeklyTop } = require('../activity/weekly');
++const { startTelemetry } = require('../telemetry');
+ module.exports = {
+     name: 'clientReady', once: true,
+     async execute(client) {
+@@ -15,6 +16,7 @@ module.exports = {
+         startNewsWatcher(client);
+         startReleaseWatcher(client);
+         startWeeklyTop(client);
++        client.stopTelemetry = startTelemetry(client);
+         console.log(`Ready! Logged in as ${client.user.tag}`);
+         // Mika is Reno's World's own bot, so it watches the blog instead of counting servers.
+         client.user.setPresence({ activities: [{ name: 'renos.world', type: ActivityType.Watching }], status: 'dnd' });
+diff --git a/src/telemetry/index.js b/src/telemetry/index.js
+new file mode 100644
+index 0000000..d1bde7b
+--- /dev/null
++++ b/src/telemetry/index.js
+@@ -0,0 +1,120 @@
++const fs = require('node:fs');
++const path = require('node:path');
++
++// Opt-in telemetry for the Mika Control Room dashboard. Set MIKA_TELEMETRY_FILE
++// to a writable path and every shard writes a small JSON file there. It holds
++// command names, outcomes, and durations, plus connection states. No user ids,
++// guild ids, options, or message content are recorded. Nothing listens on a port.
++
++const MAX_COMMANDS = 5000;
++const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
++const WRITE_MS = 15 * 1000;
++const PROVIDER_STALE_MS = 15 * 60 * 1000;
++
++const commands = [];
++const providers = new Map();
++let timer = null;
++
++function commandName(interaction) {
++    let name = '/' + String(interaction?.commandName || 'unknown');
++    try {
++        const group = interaction?.options?.getSubcommandGroup?.(false);
++        const sub = interaction?.options?.getSubcommand?.(false);
++        if (group) name += ' ' + group;
++        if (sub) name += ' ' + sub;
++    } catch { /* context menu commands have no subcommands */ }
++    return name.slice(0, 80);
++}
++
++function recordCommand(name, ok, ms) {
++    commands.push({ time: new Date().toISOString(), name: String(name).slice(0, 80), outcome: ok ? 'Success' : 'Error', ms: Math.max(0, Math.round(ms)) });
++    if (commands.length > MAX_COMMANDS) commands.splice(0, commands.length - MAX_COMMANDS);
++}
++
++// ok: true, false, or null for a request the caller cancelled (not counted).
++function recordProvider(name, ok, ms) {
++    if (ok == null) return;
++    providers.set(name, { ok: Boolean(ok), ms: Math.max(0, Math.round(ms)), at: Date.now() });
++}
++
++const READY = { 0: 'Offline', 1: 'Healthy', 2: 'Degraded', 3: 'Degraded' };
++
++function services(client) {
++    const out = [];
++    const ws = client?.ws;
++    if (ws) {
++        const up = ws.status === 0 && client.isReady?.();
++        out.push({ name: 'Discord Gateway', status: up ? 'Healthy' : 'Degraded', latency: Number.isFinite(ws.ping) && ws.ping >= 0 ? Math.round(ws.ping) : null, detail: 'Live from the bot' });
++    }
++    try {
++        const state = require('mongoose').connection.readyState;
++        out.push({ name: 'MongoDB Main', status: READY[state] || 'Unknown', detail: 'Live from the bot' });
++    } catch { /* mongoose not loaded */ }
++    try {
++        const cache = require('../db/cacheConnection');
++        if (!cache.cacheUri()) out.push({ name: 'MongoDB Cache', status: 'Unknown', detail: 'Not configured · live API lookups' });
++        else {
++            const conn = cache.getConnection();
++            out.push({ name: 'MongoDB Cache', status: conn ? READY[conn.readyState] || 'Unknown' : 'Offline', detail: 'Live from the bot' });
++        }
++    } catch { /* cache module unavailable */ }
++    for (const name of ['AniList', 'Kitsu']) {
++        const last = providers.get(name);
++        if (!last || Date.now() - last.at > PROVIDER_STALE_MS) continue;
++        out.push({ name, status: last.ok ? 'Healthy' : 'Degraded', latency: last.ms, detail: 'Last request from the bot' });
++    }
++    return out;
++}
++
++function snapshot(client) {
++    const cutoff = Date.now() - KEEP_MS;
++    while (commands.length && Date.parse(commands[0].time) < cutoff) commands.shift();
++    return {
++        version: 1,
++        capturedAt: new Date().toISOString(),
++        source: 'Mika telemetry',
++        shard: client?.shard?.ids?.[0] ?? 0,
++        commands: commands.slice(),
++        services: services(client),
++    };
++}
++
++function outputPath(client) {
++    const raw = (process.env.MIKA_TELEMETRY_FILE || '').trim();
++    if (!raw) return '';
++    // A relative path is relative to the Mika folder, wherever the process started.
++    const file = path.resolve(__dirname, '..', '..', raw);
++    const shard = client?.shard?.ids?.[0] ?? 0;
++    if (!shard) return file;
++    const ext = path.extname(file);
++    return file.slice(0, file.length - ext.length) + '.shard' + shard + ext;
++}
++
++async function write(client) {
++    const file = outputPath(client);
++    if (!file) return;
++    const tmp = file + '.' + process.pid + '.tmp';
++    await fs.promises.writeFile(tmp, JSON.stringify(snapshot(client)), { mode: 0o640 });
++    await fs.promises.rename(tmp, file);
++}
++
++function startTelemetry(client) {
++    if (timer || !outputPath(client)) return null;
++    let warned = false;
++    const tick = () => write(client).catch((error) => {
++        if (warned) return;
++        warned = true;
++        console.error('Telemetry write failed.', error && error.code ? error.code : 'unknown');
++    });
++    tick();
++    timer = setInterval(tick, WRITE_MS);
++    timer.unref?.();
++    return () => { clearInterval(timer); timer = null; };
++}
++
++function resetTelemetry() {
++    commands.length = 0;
++    providers.clear();
++}
++
++module.exports = { commandName, recordCommand, recordProvider, snapshot, services, outputPath, startTelemetry, resetTelemetry };
+diff --git a/test/telemetry.test.js b/test/telemetry.test.js
+new file mode 100644
+index 0000000..ce114bb
+--- /dev/null
++++ b/test/telemetry.test.js
+@@ -0,0 +1,66 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++const telemetry = require('../src/telemetry');
++
++test.beforeEach(() => telemetry.resetTelemetry());
++
++test('command names include subcommands and never options', () => {
++    const interaction = {
++        commandName: 'guess',
++        options: { getSubcommandGroup: () => null, getSubcommand: () => 'play', getString: () => 'secret' },
++    };
++    assert.equal(telemetry.commandName(interaction), '/guess play');
++    assert.equal(telemetry.commandName({ commandName: 'Warn', options: { getSubcommand() { throw new Error('none'); } } }), '/Warn');
++});
++
++test('snapshot holds only names, outcomes, and durations', () => {
++    telemetry.recordCommand('/search', true, 120.4);
++    telemetry.recordCommand('/level', false, 80);
++    const snap = telemetry.snapshot(null);
++    assert.equal(snap.version, 1);
++    assert.deepEqual(snap.commands.map((c) => [c.name, c.outcome, c.ms]), [['/search', 'Success', 120], ['/level', 'Error', 80]]);
++    for (const c of snap.commands) assert.deepEqual(Object.keys(c).sort(), ['ms', 'name', 'outcome', 'time']);
++});
++
++test('provider state reflects the last request; cancelled requests are ignored', () => {
++    telemetry.recordProvider('AniList', true, 210);
++    telemetry.recordProvider('AniList', null, 5);
++    telemetry.recordProvider('Kitsu', false, 8000);
++    const byName = Object.fromEntries(telemetry.services(null).map((s) => [s.name, s]));
++    assert.equal(byName.AniList.status, 'Healthy');
++    assert.equal(byName.AniList.latency, 210);
++    assert.equal(byName.Kitsu.status, 'Degraded');
++});
++
++test('gateway state comes from the client', () => {
++    const client = { ws: { status: 0, ping: 41.6 }, isReady: () => true };
++    const gateway = telemetry.services(client).find((s) => s.name === 'Discord Gateway');
++    assert.equal(gateway.status, 'Healthy');
++    assert.equal(gateway.latency, 42);
++});
++
++test('telemetry is off without MIKA_TELEMETRY_FILE and writes atomically with it', async () => {
++    delete process.env.MIKA_TELEMETRY_FILE;
++    assert.equal(telemetry.startTelemetry({}), null);
++    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mika-telemetry-'));
++    process.env.MIKA_TELEMETRY_FILE = path.join(dir, 'telemetry.json');
++    try {
++        assert.equal(telemetry.outputPath({ shard: { ids: [2] } }), path.join(dir, 'telemetry.shard2.json'));
++        process.env.MIKA_TELEMETRY_FILE = 'telemetry.json';
++        assert.equal(telemetry.outputPath({}), path.join(__dirname, '..', 'telemetry.json'));
++        process.env.MIKA_TELEMETRY_FILE = path.join(dir, 'telemetry.json');
++        telemetry.recordCommand('/ping', true, 30);
++        const stop = telemetry.startTelemetry({});
++        for (let i = 0; i < 50 && !fs.existsSync(process.env.MIKA_TELEMETRY_FILE); i++) await new Promise((r) => setTimeout(r, 10));
++        stop();
++        const written = JSON.parse(fs.readFileSync(process.env.MIKA_TELEMETRY_FILE, 'utf8'));
++        assert.equal(written.commands[0].name, '/ping');
++        assert.deepEqual(fs.readdirSync(dir), ['telemetry.json']);
++    } finally {
++        delete process.env.MIKA_TELEMETRY_FILE;
++        fs.rmSync(dir, { recursive: true, force: true });
++    }
++});
+-- 
+2.43.0
+
