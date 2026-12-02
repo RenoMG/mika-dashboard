@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Build a bounded snapshot of Mika from systemd, the journal, Git, /proc, and the bot's telemetry file."""
+"""Build a bounded snapshot of Mika from the outside: systemd, the journal, Git, package.json, /proc and /sys.
+
+Nothing here needs the bot's cooperation. The bot is never modified."""
 import argparse, datetime as dt, json, os, pathlib, platform, re, shutil, socket, subprocess, tempfile, time
 
 SERVICES = ['Mika process', 'Discord Gateway', 'MongoDB Main', 'MongoDB Cache', 'AniList', 'Kitsu']
 
-def run(*argv, timeout=10, cwd=None):
+def run(*argv, timeout=10, cwd=None, env=None):
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd, env=env,
+                              stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -71,7 +74,7 @@ def infer_states(states, logs, started):
         return {}
     since = utc(started)
     details = {}
-    for name in ['MongoDB Main', 'MongoDB Cache', 'Discord Gateway']:
+    for name in ['MongoDB Main', 'MongoDB Cache', 'Discord Gateway', 'AniList', 'Kitsu']:
         latest = next((x for x in logs if x['time'] >= since and x['source'] == name and x['level'] != 'info'), None)
         if name == 'MongoDB Cache' and not latest and any(
                 x['time'] >= since and x['source'] == name and 'not configured' in x['message'].lower() for x in logs):
@@ -82,10 +85,58 @@ def infer_states(states, logs, started):
             details[name] = 'Last event since service start'
     return details
 
-def host_metrics(root, pid, memory_bytes=None):
-    result = {'name':socket.gethostname(),'platform':platform.platform()}
-    disk = shutil.disk_usage(root)
-    result['disk'] = round(100 * disk.used / disk.total, 1)
+def _read(path):
+    try:
+        return pathlib.Path(path).read_text(errors='replace').strip()
+    except OSError:
+        return ''
+
+def temperature():
+    """CPU temperature in Celsius from /sys, preferring the CPU zone (Raspberry Pi: cpu-thermal)."""
+    zones = sorted(pathlib.Path('/sys/class/thermal').glob('thermal_zone*'))
+    best = None
+    for z in zones:
+        raw, kind = _read(z / 'temp'), _read(z / 'type').lower()
+        if not raw.lstrip('-').isdigit():
+            continue
+        c = int(raw) / 1000
+        if not -40 < c < 150:
+            continue
+        if any(k in kind for k in ('cpu', 'soc', 'x86_pkg', 'k10temp', 'coretemp')):
+            return round(c, 1)
+        best = best if best is not None else round(c, 1)
+    return best
+
+THROTTLE_BITS = {0: 'Under-voltage now', 1: 'CPU capped now', 2: 'Throttled now', 3: 'Soft temperature limit now',
+                 16: 'Under-voltage since boot', 17: 'CPU capped since boot', 18: 'Throttled since boot',
+                 19: 'Soft temperature limit since boot'}
+
+def throttling():
+    """Raspberry Pi power and heat flags from vcgencmd, if it is installed."""
+    if not shutil.which('vcgencmd'):
+        return None
+    r = run('vcgencmd', 'get_throttled', timeout=3)
+    m = re.search(r'0x[0-9a-fA-F]+', r.stdout) if r and r.returncode == 0 else None
+    if not m:
+        return None
+    v = int(m.group(), 16)
+    return [label for bit, label in THROTTLE_BITS.items() if v >> bit & 1]
+
+def os_name():
+    for line in _read('/etc/os-release').splitlines():
+        if line.startswith('PRETTY_NAME='):
+            return line.split('=', 1)[1].strip('"')
+    return platform.system()
+
+def host_metrics(root):
+    result = {'name': socket.gethostname(), 'os': os_name(), 'kernel': platform.release(),
+              'arch': platform.machine(), 'cores': os.cpu_count(),
+              'model': _read('/proc/device-tree/model').rstrip('\x00') or None}
+    try:
+        disk = shutil.disk_usage(root)
+        result.update(disk=round(100 * disk.used / disk.total, 1), diskUsed=disk.used, diskTotal=disk.total)
+    except OSError:
+        pass
     def cpu():
         vals = list(map(int, pathlib.Path('/proc/stat').read_text().splitlines()[0].split()[1:9]))
         return sum(vals), sum(vals[3:5])
@@ -98,20 +149,41 @@ def host_metrics(root, pid, memory_bytes=None):
     except (OSError, ValueError, IndexError):
         pass
     try:
+        result['load'] = [round(x, 2) for x in os.getloadavg()]
+    except OSError:
+        pass
+    try:
         mem = {k:int(v.split()[0]) for k,v in
                (line.split(':',1) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())}
         result['memory'] = round(100 * (1-mem['MemAvailable']/mem['MemTotal']), 1)
-        mins = int(float(pathlib.Path('/proc/uptime').read_text().split()[0])) // 60
-        result['uptime'] = f'{mins//1440}d {(mins%1440)//60}h {mins%60}m'
-        if memory_bytes:
-            # Whole service cgroup: the ShardingManager plus every shard process.
-            result['processMemory'] = f'{memory_bytes/1048576:.1f} MiB'
-        elif pid:
-            rss = next(x for x in pathlib.Path(f'/proc/{pid}/status').read_text().splitlines() if x.startswith('VmRSS:'))
-            result['processMemory'] = f'{int(rss.split()[1])/1024:.1f} MiB'
-    except (OSError, ValueError, KeyError, StopIteration, ZeroDivisionError):
+        result['memoryUsed'] = (mem['MemTotal'] - mem['MemAvailable']) * 1024
+        result['memoryTotal'] = mem['MemTotal'] * 1024
+        if mem.get('SwapTotal'):
+            result['swap'] = round(100 * (1 - mem['SwapFree'] / mem['SwapTotal']), 1)
+        secs = int(float(pathlib.Path('/proc/uptime').read_text().split()[0]))
+        result['uptimeSeconds'] = secs
+    except (OSError, ValueError, KeyError, ZeroDivisionError):
         pass
+    result['temperature'] = temperature()
+    result['throttling'] = throttling()
     return result
+
+def bot_info(repo, node=None):
+    """Read-only facts about the Mika checkout: version and which npm scripts exist."""
+    if not repo:
+        return {}
+    try:
+        pkg = json.loads(pathlib.Path(repo, 'package.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    scripts = pkg.get('scripts') if isinstance(pkg.get('scripts'), dict) else {}
+    info = {'name': str(pkg.get('name', ''))[:80], 'version': str(pkg.get('version', ''))[:40],
+            'scripts': sorted(k for k in scripts if isinstance(k, str))[:50],
+            'node': None}
+    if node:
+        r = run(node, '--version', timeout=5)
+        info['node'] = r.stdout.strip()[:20] if r and r.returncode == 0 else None
+    return info
 
 def atomic_json(path, data):
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as f:
@@ -128,14 +200,14 @@ def atomic_json(path, data):
 
 UNIT_RE = re.compile(r'[A-Za-z0-9_.@:-]+\.service')
 PROCESS_STATE = {'active':'Healthy','failed':'Offline','inactive':'Offline','deactivating':'Degraded','activating':'Degraded','reloading':'Degraded'}
-TELEMETRY_FRESH_S = 90
 
 def systemctl(*args, user=False):
     return run('systemctl', *(['--user'] if user else []), *args)
 
 def unit_props(unit, user=False):
     st = systemctl('show', unit, '-p', 'LoadState', '-p', 'ActiveState', '-p', 'SubState', '-p', 'MainPID',
-                   '-p', 'MemoryCurrent', '-p', 'ActiveEnterTimestampMonotonic', '-p', 'NRestarts', user=user)
+                   '-p', 'MemoryCurrent', '-p', 'ActiveEnterTimestampMonotonic', '-p', 'NRestarts',
+                   '-p', 'CPUUsageNSec', '-p', 'TasksCurrent', user=user)
     return dict(line.split('=', 1) for line in st.stdout.splitlines() if '=' in line) if st and st.returncode == 0 else {}
 
 def read_logs(unit, user=False, lines=1500):
@@ -176,36 +248,9 @@ def git_info(repo, commits=8):
         'history': history,
     }
 
-def read_telemetry(path):
-    """Merge the bot's telemetry files (one per shard). Returns (commands, services, fresh)."""
-    if not path:
-        return [], {}, False
-    path = pathlib.Path(path)
-    files = [path] + sorted(path.parent.glob(path.stem + '.shard*' + path.suffix)) if path.parent.exists() else []
-    commands, services, fresh = [], {}, False
-    for f in files:
-        try:
-            if time.time() - f.stat().st_mtime > 7 * 86400:
-                continue
-            data = json.loads(f.read_text())
-            if not isinstance(data, dict):
-                continue
-            recent = time.time() - f.stat().st_mtime <= TELEMETRY_FRESH_S
-            fresh = fresh or recent
-            for c in data.get('commands') or []:
-                if isinstance(c, dict) and isinstance(c.get('name'), str) and c.get('outcome') in ('Success', 'Error') and isinstance(c.get('time'), str):
-                    commands.append({'time': c['time'], 'name': c['name'][:80], 'outcome': c['outcome'],
-                                     'ms': c['ms'] if isinstance(c.get('ms'), (int, float)) and c['ms'] >= 0 else None})
-            if recent:
-                for s in data.get('services') or []:
-                    if isinstance(s, dict) and s.get('name') in SERVICES and s.get('status') in ('Healthy', 'Degraded', 'Offline', 'Unknown'):
-                        services.setdefault(s['name'], s)
-        except (OSError, ValueError):
-            continue
-    commands.sort(key=lambda c: c['time'], reverse=True)
-    return commands[:30000], services, fresh
+_cpu_sample = {}
 
-def process_info(props):
+def process_info(props, unit=''):
     pid = props.get('MainPID', '0')
     pid = int(pid) if pid.isdigit() else 0
     active = props.get('ActiveState', '')
@@ -213,6 +258,14 @@ def process_info(props):
     started = btime + int(mono) / 1_000_000 if mono.isdigit() and int(mono) and btime and active == 'active' else None
     mem = props.get('MemoryCurrent', '')
     restarts = props.get('NRestarts', '')
+    tasks = props.get('TasksCurrent', '')
+    # CPU use of the whole service cgroup since the previous snapshot, as a share of the machine.
+    cpu, ns, now = None, props.get('CPUUsageNSec', ''), time.monotonic()
+    if ns.isdigit() and int(ns) < 2**60 and active == 'active':
+        prev = _cpu_sample.get(unit)
+        if prev and now > prev[1] and int(ns) >= prev[0]:
+            cpu = round(100 * (int(ns) - prev[0]) / ((now - prev[1]) * 1e9 * (os.cpu_count() or 1)), 1)
+        _cpu_sample[unit] = (int(ns), now)
     return {
         'loaded': props.get('LoadState') == 'loaded',
         'state': active or 'unknown', 'subState': props.get('SubState', ''),
@@ -220,32 +273,29 @@ def process_info(props):
         'startedAt': utc(started) if started else None,
         'memoryBytes': int(mem) if mem.isdigit() and int(mem) < 2**60 else None,
         'restarts': int(restarts) if restarts.isdigit() else None,
+        'tasks': int(tasks) if tasks.isdigit() and int(tasks) < 2**60 else None,
+        'cpu': cpu,
     }, started
 
-def build_snapshot(unit, repo=None, telemetry=None, user=False, disk_root='/'):
+def build_snapshot(unit, repo=None, user=False, disk_root='/', node=None):
     props = unit_props(unit, user)
-    proc, started = process_info(props)
+    proc, started = process_info(props, unit)
     logs, journal_ok = read_logs(unit, user)
     states = {k: 'Unknown' for k in SERVICES}
     if proc['loaded']:
         states['Mika process'] = PROCESS_STATE.get(proc['state'], 'Unknown')
     details = infer_states(states, logs, started)
-    commands, live, fresh = read_telemetry(telemetry)
     services = []
     for name in SERVICES:
         s = {'name': name, 'status': states[name]}
         if name in details:
             s['detail'] = details[name]
-        # Fresh telemetry from the running bot beats anything read from logs.
-        if name in live and states['Mika process'] == 'Healthy':
-            s = {k: v for k, v in live[name].items() if k in ('name', 'status', 'detail', 'latency')}
         services.append(s)
     return {
-        'version': 1, 'capturedAt': utc(), 'source': f'Live · {unit}',
-        'unit': unit, 'process': proc, 'git': git_info(repo),
-        'journal': journal_ok, 'telemetry': {'configured': bool(telemetry), 'fresh': fresh},
-        'logs': logs, 'commands': commands, 'services': services,
-        'host': host_metrics(pathlib.Path(disk_root), proc['pid'], proc['memoryBytes']),
+        'version': 2, 'capturedAt': utc(), 'source': f'Live · {unit}',
+        'unit': unit, 'process': proc, 'git': git_info(repo), 'bot': bot_info(repo, node),
+        'journal': journal_ok, 'logs': logs, 'services': services,
+        'host': host_metrics(pathlib.Path(disk_root)),
     }
 
 def main():
@@ -253,16 +303,15 @@ def main():
     p.add_argument('--unit', default='mika.service')
     p.add_argument('--user-unit', action='store_true', help='The bot runs as a systemd --user service')
     p.add_argument('--repo', type=pathlib.Path, help='Path to the Mika checkout, for Git details')
-    p.add_argument('--telemetry', type=pathlib.Path, help='The bot\'s MIKA_TELEMETRY_FILE')
     p.add_argument('--journal-file', type=pathlib.Path, help='Parse a saved systemd JSON journal and print events')
     p.add_argument('--output', type=pathlib.Path, help='Write the snapshot here instead of printing it')
     args = p.parse_args()
     if args.journal_file:
-        payload = {'version': 1, 'capturedAt': utc(), 'source': 'Systemd journal export', 'logs': read_journal(args.journal_file.read_text())}
+        payload = {'version': 2, 'capturedAt': utc(), 'source': 'Systemd journal export', 'logs': read_journal(args.journal_file.read_text())}
     else:
         if not UNIT_RE.fullmatch(args.unit):
             p.error('Use an explicit systemd .service unit name.')
-        payload = build_snapshot(args.unit, args.repo, args.telemetry, args.user_unit)
+        payload = build_snapshot(args.unit, args.repo, args.user_unit)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         atomic_json(args.output, payload)

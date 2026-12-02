@@ -1,5 +1,0 @@
-# Lets the dashboard user control mika.service and nothing else.
-# Install with:  sudo visudo -f /etc/sudoers.d/mika-dashboard
-# Replace "pi" with the dashboard's user and mika.service with your unit name.
-# Check the systemctl path with:  command -v systemctl
-pi ALL=(root) NOPASSWD: /usr/bin/systemctl start mika.service, /usr/bin/systemctl stop mika.service, /usr/bin/systemctl restart mika.service, /usr/bin/systemctl kill --signal=SIGKILL mika.service
