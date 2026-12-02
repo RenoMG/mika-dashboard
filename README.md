@@ -23,15 +23,15 @@ cd ~/mika-dashboard
 sudo ./install.sh
 ```
 
-The installer reads Mika's user and folder from `mika.service`, then:
+The installer finds Mika's service on its own: any systemd unit with "mika" in its name. It can be a system service (`systemctl`) or a user service (`systemctl --user`). It reads Mika's user, folder, and Node.js (nvm and fnm included) from that unit, then:
 
-1. lets the dashboard start, stop, and restart `mika.service` (and nothing else) through a sudoers rule,
-2. adds that user to `systemd-journal` so it can read Mika's logs,
+1. for a system service, lets the dashboard start, stop, and restart that unit (and nothing else) through a sudoers rule. A user service needs no sudo, because the dashboard runs as the same user,
+2. adds that user to `systemd-journal` so it can read Mika's logs (and, for a user service, turns on lingering so user services start at boot),
 3. installs and starts a `mika-dashboard` service that starts on boot.
 
 At the end it prints the address to open, such as `http://192.168.1.20:4173/` or `http://raspberrypi.local:4173/`.
 
-If your bot's unit has another name, use `sudo ./install.sh --unit yourbot.service`. Add `--port 8080` to change the port. Run `sudo ./install.sh --uninstall` to remove the dashboard.
+If it finds more than one, or none, name it: `sudo ./install.sh --unit mika-bot.service`. Add `--port 8080` to change the port. Run `sudo ./install.sh --uninstall` to remove the dashboard.
 
 ## First visit: password
 

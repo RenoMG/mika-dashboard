@@ -211,7 +211,9 @@ def unit_props(unit, user=False):
     return dict(line.split('=', 1) for line in st.stdout.splitlines() if '=' in line) if st and st.returncode == 0 else {}
 
 def read_logs(unit, user=False, lines=1500):
-    q = run('journalctl', *(['--user'] if user else []), '--no-pager', '--quiet', '-u', unit,
+    # --user-unit searches every journal file this user can read. `--user -u` only opens
+    # per-user files, which don't exist when the journal is kept in memory (common on a Pi).
+    q = run('journalctl', '--no-pager', '--quiet', '--user-unit' if user else '-u', unit,
             '--since', '7 days ago', '-n', str(lines), '-o', 'json')
     return (read_journal(q.stdout), True) if q and q.returncode == 0 else ([], False)
 
