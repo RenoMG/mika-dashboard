@@ -405,11 +405,35 @@ def make_handler(args, auth, controller, snapshots):
 
 def detect(unit, user=False):
     """Read the bot's folder and node binary from its systemd unit, without touching the bot."""
-    r = collect.systemctl('show', unit, '-p', 'WorkingDirectory', '-p', 'ExecStart', user=user)
+    r = collect.systemctl('show', unit, '-p', 'WorkingDirectory', '-p', 'ExecStart', '-p', 'MainPID', user=user)
     props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line) if r and r.returncode == 0 else {}
-    wd = props.get('WorkingDirectory', '').lstrip('!-')
-    m = re.search(r'path=(\S+)', props.get('ExecStart', ''))
-    return (pathlib.Path(wd) if wd and wd != '~' else None), (m.group(1) if m else None)
+    exec_start = props.get('ExecStart', '')
+    m = re.search(r'path=(\S+)', exec_start)
+    node = m.group(1) if m else None
+    pid = props.get('MainPID', '0')
+    proc = pathlib.Path('/proc', pid) if pid.isdigit() and pid != '0' else None
+
+    def link(name):
+        try:
+            return os.readlink(proc / name) if proc else None
+        except OSError:
+            return None
+
+    # A wrapper (fnm exec, bash -lc, npm start) hides the real node, so ask the running process.
+    if not node or pathlib.Path(node).name not in ('node', 'npm'):
+        exe = link('exe')
+        node = exe if exe and pathlib.Path(exe).name == 'node' else node
+    # The checkout: the unit's WorkingDirectory, the running process's folder, or a script path in ExecStart.
+    argv = re.search(r'argv\[\]=([^;]*)', exec_start)
+    candidates = [props.get('WorkingDirectory', '').lstrip('!-'), link('cwd')]
+    candidates += [str(pathlib.Path(a).parent) for a in (argv.group(1).split() if argv else []) if a.startswith('/')]
+    for c in candidates:
+        if not c or c == '~':
+            continue
+        for d in (pathlib.Path(c), *pathlib.Path(c).parents):
+            if (d / '.git').exists() and (d / 'package.json').exists():
+                return d, node
+    return None, node
 
 
 def lan_addresses():
