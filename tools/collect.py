@@ -10,15 +10,26 @@ def run(*argv):
     except (OSError, subprocess.TimeoutExpired):
         return None
 
+# Keep these rules in sync with journal() in dist/app.js. They match the
+# console output of the Mika bot (src/mongoEvents, src/db/cacheConnection.js,
+# src/events/ready.js and mika.js's ShardingManager).
+CACHE_RE = re.compile(r'cache database|cache mongodb|cache eviction|cache indexes')
+MAIN_RE = re.compile(r'\bdatabase\b|mongoose|mongo|index build')
+GATEWAY_RE = re.compile(r'discord|gateway|logged in as|launched shard|\bshard\b')
+OK_RE = re.compile(r'^(?:re)?connected to|reconnected|session resumed|^ready! logged in')
+ERROR_RE = re.compile(r'error\b|timed? out|failed|exception|econnrefused|enotfound|not created')
+WARN_RE = re.compile(r'disconnect|rate limit|warning|skipp(?:ed|ing)')
+STACK_RE = re.compile(r'^\s+at\s')
+
 def classify(message, priority):
-    s = message.lower()
-    source = ('MongoDB Cache' if re.search(r'cache database|cache mongodb', s) else
-              'MongoDB Main' if re.search(r'\bdatabase\b|mongoose|mongodb', s) else
+    s = message.strip().lower()
+    source = ('MongoDB Cache' if CACHE_RE.search(s) else
+              'MongoDB Main' if MAIN_RE.search(s) else
               'AniList' if 'anilist' in s else 'Kitsu' if 'kitsu' in s else
-              'Discord Gateway' if re.search(r'discord|gateway', s) else 'Mika process')
-    level = ('ok' if re.search(r'reconnected|session resumed', s) else
-             'error' if re.search(r'\berror\b|timed? out|failed|exception', s) or priority in ['0','1','2','3'] else
-             'warn' if re.search(r'disconnect|rate limit|warning', s) or priority == '4' else 'info')
+              'Discord Gateway' if GATEWAY_RE.search(s) else 'Mika process')
+    level = ('ok' if OK_RE.search(s) else
+             'error' if ERROR_RE.search(s) or priority in ['0','1','2','3'] else
+             'warn' if WARN_RE.search(s) or priority == '4' else 'info')
     return source, level
 
 def utc(t=None):
@@ -30,7 +41,9 @@ def read_journal(raw):
         try:
             frame = json.loads(line)
             message = frame['MESSAGE']
-            if not isinstance(message, str):
+            # Stack frames from console.error(redact(error)) arrive as separate
+            # journal lines; they add noise and local paths, not events.
+            if not isinstance(message, str) or not message.strip() or STACK_RE.match(message):
                 continue
             stamp = utc(int(frame['__REALTIME_TIMESTAMP']) / 1_000_000)
             source, level = classify(message, str(frame.get('PRIORITY', '')))
@@ -41,7 +54,35 @@ def read_journal(raw):
             continue
     return sorted(result, key=lambda x:x['time'], reverse=True)
 
-def host_metrics(root, pid):
+def boot_time():
+    try:
+        line = next(x for x in pathlib.Path('/proc/stat').read_text().splitlines() if x.startswith('btime '))
+        return int(line.split()[1])
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+
+def infer_states(states, logs, started):
+    """Derive connection states from events logged since the current service start.
+
+    Mongoose and the bot log every connect, disconnect and reconnect, so the
+    latest such event since this start is a reasonable last known state. Older
+    events say nothing about the current process, so those stay Unknown."""
+    if states['Mika process'] != 'Healthy' or started is None:
+        return {}
+    since = utc(started)
+    details = {}
+    for name in ['MongoDB Main', 'MongoDB Cache', 'Discord Gateway']:
+        latest = next((x for x in logs if x['time'] >= since and x['source'] == name and x['level'] != 'info'), None)
+        if name == 'MongoDB Cache' and not latest and any(
+                x['time'] >= since and x['source'] == name and 'not configured' in x['message'].lower() for x in logs):
+            details[name] = 'Not configured · live API lookups'
+            continue
+        if latest:
+            states[name] = 'Healthy' if latest['level'] == 'ok' else 'Degraded'
+            details[name] = 'Last event since service start'
+    return details
+
+def host_metrics(root, pid, memory_bytes=None):
     result = {'name':socket.gethostname(),'platform':platform.platform()}
     disk = shutil.disk_usage(root)
     result['disk'] = round(100 * disk.used / disk.total, 1)
@@ -62,7 +103,10 @@ def host_metrics(root, pid):
         result['memory'] = round(100 * (1-mem['MemAvailable']/mem['MemTotal']), 1)
         mins = int(float(pathlib.Path('/proc/uptime').read_text().split()[0])) // 60
         result['uptime'] = f'{mins//1440}d {(mins%1440)//60}h {mins%60}m'
-        if pid:
+        if memory_bytes:
+            # Whole service cgroup: the ShardingManager plus every shard process.
+            result['processMemory'] = f'{memory_bytes/1048576:.1f} MiB'
+        elif pid:
             rss = next(x for x in pathlib.Path(f'/proc/{pid}/status').read_text().splitlines() if x.startswith('VmRSS:'))
             result['processMemory'] = f'{int(rss.split()[1])/1024:.1f} MiB'
     except (OSError, ValueError, KeyError, StopIteration, ZeroDivisionError):
@@ -100,7 +144,8 @@ def main():
         logs = read_journal(args.journal_file.read_text() if args.journal_file else q.stdout if q and q.returncode == 0 else '')
         if not args.journal_file and (not q or q.returncode != 0):
             print('Warning: journal unavailable; check the unit name and read permissions.', flush=True)
-        st = None if args.journal_file else run('systemctl','show',args.unit,'-p','LoadState','-p','ActiveState','-p','MainPID')
+        st = None if args.journal_file else run('systemctl','show',args.unit,'-p','LoadState','-p','ActiveState','-p','MainPID',
+                                                '-p','MemoryCurrent','-p','ActiveEnterTimestampMonotonic')
         props = dict(line.split('=',1) for line in st.stdout.splitlines() if '=' in line) if st and st.returncode == 0 else {}
         pid = int(props.get('MainPID','0')) if props.get('MainPID','0').isdigit() else 0
         if pid:
@@ -109,9 +154,14 @@ def main():
         states = {k:'Unknown' for k in SERVICES}
         if props.get('LoadState') == 'loaded':
             states['Mika process'] = {'active':'Healthy','failed':'Offline','inactive':'Offline','deactivating':'Degraded','activating':'Degraded'}.get(props.get('ActiveState'),'Unknown')
+        mono, btime = props.get('ActiveEnterTimestampMonotonic', ''), boot_time()
+        started = btime + int(mono) / 1_000_000 if mono.isdigit() and int(mono) and btime else None
+        details = infer_states(states, logs, started)
+        mem = props.get('MemoryCurrent', '')
+        memory_bytes = int(mem) if mem.isdigit() and int(mem) < 2**60 else None
         payload = {'version':1,'capturedAt':captured,'source':'Systemd journal export' if args.journal_file else f'Local journal · {args.unit}',
-                   'logs':logs,'services':[{'name':k,'status':v} for k,v in states.items()],
-                   'host':host_metrics(args.output.parent,pid)}
+                   'logs':logs,'services':[{'name':k,'status':v,**({'detail':details[k]} if k in details else {})} for k,v in states.items()],
+                   'host':host_metrics(args.output.parent,pid,memory_bytes)}
         atomic_json(args.output,payload)
         print(f'Saved {args.output} ({len(logs)} events)',flush=True)
         if not args.interval:

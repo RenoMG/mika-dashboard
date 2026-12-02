@@ -12,7 +12,7 @@ python3 -m http.server 4173 --bind 127.0.0.1 --directory dist
 
 Open http://127.0.0.1:4173/ on that computer. No package install, build, or account is needed.
 
-The dashboard includes command volume, errors, P95 duration, service health, a searchable incident timeline and CSV export, a read-only collection snapshot browser, host resource gauges, release history, and dark/light themes. Start in **Data & settings** to import a JSON snapshot or a systemd JSON Lines journal. Imports stay in browser memory until reload; theme preference is stored locally.
+The dashboard includes command volume, errors, P95 duration, service health, a searchable incident timeline and CSV export, a read-only collection snapshot browser, host resource gauges, release history, and light/dark/system themes. The layout adapts to phones with a slide-out menu and stacked tables. Start in **Data & settings** to import a JSON snapshot or a systemd JSON Lines journal. Imports stay in browser memory until reload; theme preference is stored locally.
 
 ## Run the read-only collector on the Pi
 
@@ -28,9 +28,11 @@ To inspect an offline journal instead, export it with `journalctl -u mika.servic
 
 ### What can be observed without bot changes?
 
-- Existing systemd output can show database errors and reconnects. Main reconnects do not prove when an outage began. The collector leaves current database and API health unknown without a fresh authoritative status signal; historical events still appear in Logs and Connections.
+- The journal parser matches Mika's own console output: `Connected/Disconnected/Reconnected to database.`, the `cache database` equivalents from `src/db/cacheConnection.js`, `Database error.`, `Ready! Logged in as …`, and `Launched shard N`. Stack-trace frames from `console.error` are skipped.
+- MongoDB Main, MongoDB Cache, and Discord Gateway show their last known state from events logged **since the current service start** (taken from systemd). Older events don't describe the running process, so those stay Unknown. AniList and Kitsu stay Unknown because the bot doesn't log successful API calls.
+- Bot memory uses the service's whole cgroup (`MemoryCurrent`), so it counts the ShardingManager and every shard process, not just `mika.js`.
 - Collection browsing requires a separately generated, sanitized snapshot. Command totals, latency, and success rates require a per-command telemetry input. The existing bot journal is not a complete log of successful commands.
-- Host metrics come from Linux `/proc`, available disk space, and the service's main PID when readable. Release history requires release records in a snapshot. There are no controls to restart Mika, deploy code, or run migrations.
+- Host metrics come from Linux `/proc`, available disk space, and systemd's memory accounting for the unit. Release history requires release records in a snapshot. There are no controls to restart Mika, deploy code, or run migrations.
 
 ### Snapshot format
 
