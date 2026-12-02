@@ -280,6 +280,37 @@ input[type=password]{border:1px solid var(--edge);border-radius:var(--radius-sm)
 #confirm p{color:var(--soft);margin:10px 0 20px}
 .dialog-actions{display:flex;justify-content:flex-end;gap:8px}
 
+/* Sign-in, setup, forms */
+.auth-card{max-width:440px;margin:6vh auto 0;padding:28px;border:1px solid var(--edge);border-radius:20px;background:var(--surface);box-shadow:var(--shadow)}
+.auth-card .eyebrow{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:.85rem;margin-bottom:10px}
+.auth-card .eyebrow svg{width:16px;height:16px;fill:var(--accent)}
+.auth-card>p{color:var(--soft);margin:10px 0 20px}
+.field{display:grid;gap:5px;font-size:.85rem;color:var(--soft)}
+.field input{width:100%;border:1px solid var(--edge);border-radius:var(--radius-sm);background:var(--surface);min-height:40px;padding:7px 13px;font-size:.95rem}
+.token-form .btn{display:inline-flex;align-items:center;gap:7px}
+.token-form .btn svg{width:16px;height:16px}
+details{border-top:1px solid var(--line);padding:12px 0}
+details:last-child{padding-bottom:0}
+summary{cursor:pointer;font-size:.92rem;font-weight:500;color:var(--soft)}
+details[open] summary{margin-bottom:14px}
+.note.warn{background:var(--warn-soft);color:var(--text)}
+.note.warn svg{color:var(--warn)}
+.note a.inline{font-size:inherit}
+.card.warn .big{color:var(--warn)}
+.card.error .big{color:var(--err)}
+a.btn{display:inline-flex;align-items:center}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 18px;margin:16px 0 0;font-size:.9rem}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0;color:var(--text);overflow-wrap:anywhere}
+.tasks{display:grid}
+.task{display:flex;align-items:center;gap:14px;padding:13px 0;border-bottom:1px solid var(--line)}
+.task:first-child{padding-top:0}
+.task:last-child{border-bottom:0;padding-bottom:0}
+.task>div{flex:1;min-width:0}
+.task strong{font-weight:550}
+.task .hint{margin-top:2px}
+.panel-head>[data-live]{flex-shrink:0}
+
 /* Responsive */
 @media (max-width:1100px){
   .shell{grid-template-columns:220px minmax(0,1fr)}
@@ -320,6 +351,10 @@ input[type=password]{border:1px solid var(--edge);border-radius:var(--radius-sm)
   .page-head>select,.section-head>select{width:100%}
   .section-head{flex-wrap:wrap}
   .filterbar>*{flex:1 1 100%}
+  .task{flex-wrap:wrap}
+  .task>.btn{margin-left:52px}
+  .panel-head{flex-wrap:wrap}
+  .auth-card{margin-top:2vh;padding:20px}
   /* Tables become stacked rows */
   .stack thead{display:none}
   .stack,.stack tbody{display:block}

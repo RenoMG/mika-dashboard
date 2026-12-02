@@ -1,66 +1,77 @@
 # Mika Control Room
 
-A control panel for the [Mika](https://github.com/RenoMG/Mika) Discord bot. It runs on the same machine as Mika (a Raspberry Pi, say) and shows:
+A local dashboard and maintenance panel for the [Mika](https://github.com/RenoMG/Mika) Discord bot. It runs on the same machine as Mika (a Raspberry Pi, say), and any phone or computer on your home network can open it.
 
-- **Bot status:** running or stopped, PID, uptime, memory across all shards, and restart count, from systemd.
-- **Controls:** Start, Stop, Restart, Force stop, Check for updates, Git pull, and Pull & restart.
-- **Git:** branch, commit, how far behind `origin` you are, local changes, and recent commits.
-- **Logs and incidents:** live from Mika's journal, classified by source (Discord, MongoDB, cache, AniList, Kitsu), with search and CSV export.
-- **Commands:** volume, success rate, P95 duration, and recent invocations, recorded by the bot itself.
-- **Connections:** Discord gateway ping, MongoDB main and cache states, and AniList/Kitsu health, live from the bot.
-- **Host:** CPU, memory, and disk.
+It is **completely separate from the bot**. Mika doesn't know it exists, and the dashboard never changes Mika's code or config. Everything it shows comes from outside the bot:
 
-Everything is Python and browser standard library. There's no build step, no `pip install`, and no external requests.
+- **Bot status:** running or stopped, uptime, CPU, memory across all shards, and restart count, from systemd.
+- **Logs and incidents:** live from Mika's journal, sorted by source (Discord, MongoDB, cache, AniList, Kitsu). Includes the most frequent errors, search, and CSV export.
+- **Connections:** Discord, MongoDB main and cache, AniList and Kitsu states, read from what Mika logs since its last start.
+- **Host:** CPU, load, memory, disk, temperature, uptime, and Raspberry Pi under-voltage and throttling warnings.
+- **Controls:** Start, Stop, Restart, and Force stop.
+- **Maintenance:** Check for updates, Git pull, Pull & restart, Install dependencies, Deploy slash commands, and Check and Migrate database. These run Mika's own `npm` scripts, and each button only shows up if Mika's `package.json` has that script.
 
-## Setup on the Pi
+It uses only Python's and the browser's standard libraries. There's no build step, no `pip install`, and no outside requests.
 
-These steps assume Mika runs as a systemd service called `mika.service` from `/home/pi/Mika` as user `pi`. Change the names to match yours.
+## Install
 
-1. **Turn on the bot's telemetry.** Add this to Mika's `.env`, then restart Mika:
+On the Pi, as the user that runs Mika (usually `pi`):
 
-   ```sh
-   MIKA_TELEMETRY_FILE=telemetry.json
-   ```
+```sh
+git clone https://github.com/RenoMG/mika-dashboard ~/mika-dashboard
+cd ~/mika-dashboard
+sudo ./install.sh
+```
 
-   Every 15 seconds the bot writes command names, outcomes, durations, and connection states to that file. It holds no user ids, server ids, or message content, and opens no ports. Leave it unset to turn telemetry off. The dashboard still works, without command stats and with connection states read from logs.
+The installer reads Mika's user and folder from `mika.service`, then:
 
-2. **Clone this repo and create a token** for the controls:
+1. lets the dashboard start, stop, and restart `mika.service` (and nothing else) through a sudoers rule,
+2. adds that user to `systemd-journal` so it can read Mika's logs,
+3. installs and starts a `mika-dashboard` service that starts on boot.
 
-   ```sh
-   git clone https://github.com/RenoMG/mika-dashboard ~/mika-dashboard
-   cd ~/mika-dashboard
-   echo "MIKA_DASHBOARD_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')" > .env
-   chmod 600 .env
-   ```
+At the end it prints the address to open, such as `http://192.168.1.20:4173/` or `http://raspberrypi.local:4173/`.
 
-3. **Allow the controls to manage the bot.** The dashboard runs as `pi`, so it needs permission to run `systemctl` for `mika.service`, and only that:
+If your bot's unit has another name, use `sudo ./install.sh --unit yourbot.service`. Add `--port 8080` to change the port. Run `sudo ./install.sh --uninstall` to remove the dashboard.
 
-   ```sh
-   sudo visudo -f /etc/sudoers.d/mika-dashboard   # paste deploy/mika-dashboard.sudoers
-   sudo usermod -aG systemd-journal pi            # read Mika's logs
-   ```
+## First visit: password
 
-   If Mika runs as a user service (`systemctl --user`), skip sudo and pass `--user-unit` to the server.
+The first time you open the dashboard, it asks you to pick a **username and password**, or to skip. With no password, anyone on your network can use the controls, and the dashboard shows a reminder. You can turn the password on, change it, or turn it off any time under **Settings**.
 
-4. **Run it as a service** so it starts on boot:
+Forgot it? On the Pi, in the dashboard folder, run:
 
-   ```sh
-   sudo cp deploy/mika-dashboard.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now mika-dashboard
-   ```
+```sh
+python3 tools/server.py --reset-password
+```
 
-5. **Open it.** On the Pi, go to http://127.0.0.1:4173/. From another computer, tunnel in:
+Then reload the page.
 
-   ```sh
-   ssh -L 4173:127.0.0.1:4173 pi@your-pi
-   ```
+Passwords are hashed with PBKDF2 and stored in `data/auth.json` (readable only by the dashboard's user). Signing in sets a cookie that lasts 30 days, or 1 day if you untick "Keep me signed in".
 
-   Then open http://127.0.0.1:4173/ there. Paste the token from `.env` under **Settings**.
+## Updating the dashboard
 
-To try it by hand first: `MIKA_DASHBOARD_TOKEN=... python3 tools/server.py --unit mika.service --repo /home/pi/Mika`.
+```sh
+cd ~/mika-dashboard && git pull && sudo systemctl restart mika-dashboard
+```
 
-## What the controls do
+## Running it by hand
+
+```sh
+python3 tools/server.py
+```
+
+It finds Mika's folder and Node.js from `mika.service` on its own. Useful options:
+
+| Option | What it does |
+| --- | --- |
+| `--unit NAME.service` | The bot's systemd unit (default `mika.service`) |
+| `--repo PATH` | Mika's folder, if it can't be found from the unit |
+| `--npm PATH` | npm to use for maintenance tasks |
+| `--port N` | Port (default 4173) |
+| `--bind 127.0.0.1` | Only allow this machine (default: every network interface) |
+| `--allow-host NAME` | Another host name to accept, like a custom DNS name. IP addresses and the Pi's own name always work |
+| `--user-unit` | Mika runs as a `systemctl --user` service (no sudo needed) |
+
+## What the buttons run
 
 | Button | Runs |
 | --- | --- |
@@ -68,29 +79,24 @@ To try it by hand first: `MIKA_DASHBOARD_TOKEN=... python3 tools/server.py --uni
 | Force stop | `systemctl kill --signal=SIGKILL`, then `systemctl stop` so `Restart=` doesn't bring it back |
 | Check for updates | `git fetch --prune` |
 | Git pull | `git pull --ff-only`, then `npm ci --omit=dev` if `package.json` or the lockfile changed |
-| Pull & restart | Git pull, then Restart if the pull succeeded |
+| Pull & restart | Git pull, then Restart if the pull worked |
+| Install dependencies | `npm ci --omit=dev` |
+| Deploy slash commands | `npm run deploy:commands` |
+| Check database | `npm run db:check` (read-only) |
+| Migrate database | `npm run db:migrate` |
 
-Stop, Restart, Force stop, and both pulls ask for confirmation. One action runs at a time, and the output of each shows on the dashboard. A pull never merges or overwrites local changes: if it can't fast-forward, it stops and shows Git's message. If slash commands or models changed, the output reminds you to run `npm run deploy:commands` or `npm run db:check`.
+npm tasks run in Mika's folder as Mika's user, so they use Mika's own `.env`. Risky actions ask you to confirm first. Only one runs at a time, and each one's output shows on the page. A pull never merges or overwrites local changes: if it can't fast-forward, it stops and shows Git's message.
 
 ## Security
 
-- The server listens on `127.0.0.1` by default. Use an SSH tunnel or Tailscale to reach it rather than opening a port. With `--bind 0.0.0.0` it refuses to start without a token. Add the name you browse to with `--allow-host mika-pi:4173`.
-- With a token set, **every** API call needs it, because logs can hold private data. Without a token the dashboard is view-only and the controls are off.
-- Requests with a foreign `Host` or `Origin` are refused, which blocks DNS rebinding and cross-site requests. Pages are served with a strict Content-Security-Policy.
-- The sudoers rule allows exactly four `systemctl` commands for one unit. URLs with credentials, and `token=`/`password=` values, are redacted from action output and logs.
+- The dashboard listens on your whole network so other devices can reach it. Keep it on your home network. To use it away from home, use something like Tailscale rather than forwarding the port on your router.
+- With a password set, every page and action needs you to be signed in. After 5 wrong tries, sign-in is blocked for 5 minutes.
+- Requests are refused if they name a domain the dashboard doesn't recognize (this blocks DNS rebinding) or come from another site. Actions need JSON, and the session cookie is `SameSite=Strict` and `HttpOnly`. Pages are served with a strict Content-Security-Policy.
+- The sudoers rule allows exactly four `systemctl` commands for one unit. Credentials in URLs, and `token=` or `password=` values, are hidden in action output and logs.
+- The connection is plain HTTP, which is normal for a home-network tool. Tailscale encrypts traffic if you want that.
 
-## Server options
-
-```
-python3 tools/server.py [--unit mika.service] [--user-unit] [--repo PATH] [--telemetry PATH]
-                        [--bind 127.0.0.1] [--port 4173] [--token-file PATH] [--allow-host HOST:PORT] [--no-sudo]
-```
-
-`--telemetry` defaults to `REPO/telemetry.json`. `--no-sudo` calls `systemctl` directly, for when the server runs as root or polkit allows it. `tools/collect.py` prints the same snapshot as JSON, which helps with debugging: `python3 tools/collect.py --repo /home/pi/Mika`.
-
-## Checks
+## Tests
 
 ```sh
-node --check dist/app.js
-python3 -m unittest discover -s tests
+python3 -m unittest tests.test_server tests.test_collector
 ```

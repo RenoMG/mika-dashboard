@@ -1,27 +1,38 @@
 #!/usr/bin/env python3
-"""Serve the Mika Control Room and run bot controls (start, stop, restart, Git pull).
+"""Serve the Mika Control Room: status, logs, host stats, bot controls, and maintenance.
 
-Standard library only. Binds to 127.0.0.1 by default. Controls need a token
-(MIKA_DASHBOARD_TOKEN or --token-file); without one the dashboard is view-only.
+Standard library only, and fully separate from the bot: it watches Mika through
+systemd, the journal, Git, and package.json, and never changes the bot's code
+or config. Listens on every interface (port 4173) so other devices on your
+network can open it. Set an optional username and password from the dashboard.
 """
-import argparse, hmac, http.server, ipaddress, json, os, pathlib, re, shutil, socket, sys, threading, time, uuid
+import argparse, http.cookies, http.server, ipaddress, json, os, pathlib, re, shutil, socket, sys, threading, time, uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import auth as auth_mod  # noqa: E402
 import collect  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DIST = ROOT / 'dist'
 SNAPSHOT_TTL_S = 4
 MAX_BODY = 4096
+COOKIE = 'mika_session'
+
+# name: (label, group, npm script it needs or None)
 ACTIONS = {
-    'start': 'Start',
-    'stop': 'Stop',
-    'restart': 'Restart',
-    'kill': 'Force stop',
-    'fetch': 'Check for updates',
-    'pull': 'Git pull',
-    'pull-restart': 'Pull & restart',
+    'start': ('Start', 'process', None),
+    'stop': ('Stop', 'process', None),
+    'restart': ('Restart', 'process', None),
+    'kill': ('Force stop', 'process', None),
+    'fetch': ('Check for updates', 'git', None),
+    'pull': ('Git pull', 'git', None),
+    'pull-restart': ('Pull & restart', 'git', None),
+    'npm-install': ('Install dependencies', 'npm', None),
+    'deploy-commands': ('Deploy slash commands', 'npm', 'deploy:commands'),
+    'db-check': ('Check database', 'npm', 'db:check'),
+    'db-migrate': ('Migrate database', 'npm', 'db:migrate'),
 }
+SCRIPT_TIMEOUT = {'deploy:commands': 300, 'db:check': 600, 'db:migrate': 1800}
 SECRET_RE = [
     (re.compile(r'(?i)(?:mongodb(?:\+srv)?|https?)://[^\s"<>]*@[^\s"<>]+'), '[redacted URL]'),
     (re.compile(r'(?i)\b(token|password|secret|api[_ -]?key)(\s*[:=]\s*)[^\s,;]+'), r'\1\2[redacted]'),
@@ -34,6 +45,14 @@ def redact(text):
     return text
 
 
+def npm_scripts(repo):
+    try:
+        scripts = json.loads(pathlib.Path(repo, 'package.json').read_text()).get('scripts')
+        return set(scripts) if isinstance(scripts, dict) else set()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
 class Controller:
     """Runs one action at a time and keeps a short history of results."""
 
@@ -44,31 +63,49 @@ class Controller:
         self.history = []
         self.current = None
 
+    def available(self):
+        """Actions that can run with this setup, so the UI shows only working buttons."""
+        scripts = npm_scripts(self.repo) if self.repo else set()
+        out = []
+        for name, (_, group, script) in ACTIONS.items():
+            if group == 'git' and not self.repo:
+                continue
+            if group == 'npm' and not (self.repo and self.npm and (script is None or script in scripts)):
+                continue
+            out.append(name)
+        return out
+
     def _systemctl(self, *args):
         argv = ['systemctl'] + (['--user'] if self.user_unit else []) + list(args) + [self.unit]
         if self.sudo:
             argv = ['sudo', '-n'] + argv
         return argv
 
-    def _step(self, record, argv, timeout=60, cwd=None):
+    def _npm_env(self):
+        # npm scripts start node via `#!/usr/bin/env node`, so node's folder must be on PATH.
+        env = dict(os.environ)
+        env['PATH'] = str(pathlib.Path(self.npm).parent) + os.pathsep + env.get('PATH', '/usr/bin:/bin')
+        return env
+
+    def _step(self, record, argv, timeout=60, cwd=None, env=None):
         record['output'] += '$ ' + ' '.join(argv) + '\n'
-        r = collect.run(*argv, timeout=timeout, cwd=cwd)
+        r = collect.run(*argv, timeout=timeout, cwd=cwd, env=env)
         if r is None:
             record['output'] += 'Command failed to run or timed out.\n'
             return False
         out = (r.stdout + r.stderr).strip()
         if out:
-            record['output'] += redact(out)[-6000:] + '\n'
+            record['output'] += redact(out)[-12000:] + '\n'
         if r.returncode != 0:
             record['output'] += f'Exited with status {r.returncode}.\n'
             if self.sudo and 'password is required' in r.stderr:
-                record['output'] += 'sudo needs a NOPASSWD rule for this command. See deploy/mika-dashboard.sudoers.\n'
+                record['output'] += 'sudo needs permission for this. Run sudo ./install.sh again on the Pi.\n'
         return r.returncode == 0
 
+    def _npm(self, record, *args, timeout=900):
+        return self._step(record, [self.npm, *args], timeout=timeout, cwd=str(self.repo), env=self._npm_env())
+
     def _pull(self, record):
-        if not self.repo:
-            record['output'] += 'No --repo configured, so Git actions are off.\n'
-            return False
         git = ['git', '-C', str(self.repo)]
         before = collect.run(*git, 'rev-parse', 'HEAD')
         if not self._step(record, git + ['pull', '--ff-only'], timeout=180):
@@ -79,13 +116,15 @@ class Controller:
             files = changed.stdout.split() if changed else []
             if {'package.json', 'package-lock.json'} & set(files):
                 if not self.npm:
-                    record['output'] += 'Dependencies changed, but npm was not found. Run npm ci yourself.\n'
+                    record['output'] += 'Dependencies changed, but npm was not found. Install them yourself.\n'
                     return False
-                if not self._step(record, [self.npm, 'ci', '--omit=dev', '--no-audit', '--no-fund'], timeout=900, cwd=str(self.repo)):
+                if not self._npm(record, 'ci', '--omit=dev', '--no-audit', '--no-fund'):
                     return False
-            for hint, cmd in (('src/commands/', 'npm run deploy:commands'), ('src/Models/', 'npm run db:check')):
+            for hint, label in (('src/commands/', 'Deploy slash commands'), ('src/Models/', 'Check database')):
                 if any(f.startswith(hint) for f in files):
-                    record['output'] += f'Note: files under {hint} changed. You may need to run {cmd}.\n'
+                    record['output'] += f'Note: files under {hint} changed. You may want to run {label} on the Maintenance page.\n'
+        else:
+            record['output'] += 'Already up to date.\n'
         return True
 
     def _run(self, record):
@@ -99,11 +138,16 @@ class Controller:
                 self._step(record, self._systemctl('kill', '--signal=SIGKILL'))
                 ok = self._step(record, self._systemctl('stop'))
             elif name == 'fetch':
-                ok = bool(self.repo) and self._step(record, ['git', '-C', str(self.repo), 'fetch', '--prune'], timeout=120)
+                ok = self._step(record, ['git', '-C', str(self.repo), 'fetch', '--prune'], timeout=120)
             elif name == 'pull':
                 ok = self._pull(record)
             elif name == 'pull-restart':
                 ok = self._pull(record) and self._step(record, self._systemctl('restart'))
+            elif name == 'npm-install':
+                ok = self._npm(record, 'ci', '--omit=dev', '--no-audit', '--no-fund')
+            else:
+                script = ACTIONS[name][2]
+                ok = self._npm(record, 'run', script, timeout=SCRIPT_TIMEOUT.get(script, 600))
         except Exception as error:  # keep the server alive whatever happens
             record['output'] += f'Unexpected error: {type(error).__name__}\n'
         record.update(state='ok' if ok else 'failed', finishedAt=collect.utc())
@@ -111,13 +155,13 @@ class Controller:
         with self.lock:
             self.current = None
             self.history.insert(0, record)
-            del self.history[15:]
+            del self.history[20:]
 
     def start(self, name):
         with self.lock:
             if self.current:
-                return None, f'{ACTIONS[self.current["action"]]} is still running.'
-            record = {'id': uuid.uuid4().hex[:12], 'action': name, 'label': ACTIONS[name], 'state': 'running',
+                return None, f'{self.current["label"]} is still running.'
+            record = {'id': uuid.uuid4().hex[:12], 'action': name, 'label': ACTIONS[name][0], 'state': 'running',
                       'startedAt': collect.utc(), 'finishedAt': None, 'output': ''}
             self.current = record
         threading.Thread(target=self._run, args=(record,), daemon=True).start()
@@ -136,7 +180,7 @@ class Snapshots:
         with self.lock:
             if force or not self.cached or time.time() - self.at > SNAPSHOT_TTL_S:
                 a = self.args
-                self.cached = collect.build_snapshot(a.unit, a.repo, a.telemetry, a.user_unit, a.repo or '/')
+                self.cached = collect.build_snapshot(a.unit, a.repo, a.user_unit, a.repo or '/', a.node)
                 self.at = time.time()
             return self.cached
 
@@ -145,8 +189,36 @@ class Snapshots:
             self.at = 0
 
 
-def make_handler(args, token, controller, snapshots):
-    allowed_hosts = {f'{h}:{args.port}' for h in ('127.0.0.1', 'localhost', '[::1]')} | set(args.allow_host or [])
+def host_name(header):
+    """The name part of a Host header, lowercased, without the port."""
+    h = (header or '').strip().lower()
+    if h.startswith('['):
+        return h[1:h.find(']')] if ']' in h else ''
+    return h.rsplit(':', 1)[0] if h.count(':') == 1 else h
+
+
+def make_host_check(extra=(), any_host=False):
+    me = socket.gethostname().lower()
+    names = {'localhost', me, me + '.local', me.split('.')[0] + '.local'} | {host_name(x) for x in extra or []}
+
+    def ok(header):
+        # Blocks DNS rebinding: a page on someone else's domain can't reach this server,
+        # while plain IP addresses and this machine's own names always work.
+        if any_host:
+            return True
+        name = host_name(header)
+        if name in names:
+            return True
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            return False
+    return ok
+
+
+def make_handler(args, auth, controller, snapshots):
+    host_ok = make_host_check(args.allow_host, args.any_host)
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         server_version = 'MikaControlRoom'
@@ -166,78 +238,163 @@ def make_handler(args, token, controller, snapshots):
             self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             super().end_headers()
 
-        def _json(self, code, body):
+        def _json(self, code, body, cookie=None):
             data = json.dumps(body, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('Content-Length', str(len(data)))
+            if cookie is not None:
+                self.send_header('Set-Cookie', cookie)
             self.end_headers()
             self.wfile.write(data)
 
-        def _host_ok(self):
-            # Blocks DNS rebinding: a page on another name can't reach this server.
-            return args.any_host or self.headers.get('Host', '') in allowed_hosts
+        # ---- sessions ----
+        def _session(self):
+            try:
+                jar = http.cookies.SimpleCookie(self.headers.get('Cookie', ''))
+            except http.cookies.CookieError:
+                return ''
+            return jar[COOKIE].value if COOKIE in jar else ''
 
-        def _authorized(self):
-            if not token:
-                return False
-            got = self.headers.get('Authorization', '')
-            ok = got.startswith('Bearer ') and hmac.compare_digest(got[7:].encode(), token.encode())
-            if not ok and got:
-                time.sleep(1)  # slows guessing
-            return ok
+        def _signed_in(self):
+            return not auth.enabled or auth.valid(self._session())
+
+        def _cookie(self, remember):
+            value, max_age = auth.issue(remember)
+            return f'{COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict' + (f'; Max-Age={max_age}' if max_age else '')
+
+        @staticmethod
+        def _clear_cookie():
+            return f'{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
+
+        def _auth_state(self):
+            return {'enabled': auth.enabled, 'setupDone': auth.setup_done, 'signedIn': self._signed_in(),
+                    'username': auth.username if self._signed_in() else ''}
 
         def _info(self):
-            return {'controls': bool(token), 'unit': args.unit, 'repo': bool(args.repo),
-                    'telemetry': bool(args.telemetry), 'actions': ACTIONS}
+            return {'unit': args.unit, 'repo': str(args.repo) if args.repo else None, 'npm': bool(args.npm),
+                    'actions': {k: {'label': v[0], 'group': v[1]} for k, v in ACTIONS.items()},
+                    'available': controller.available()}
 
+        # ---- GET ----
         def do_GET(self):
-            if not self._host_ok():
-                return self._json(421, {'error': 'Unrecognized Host header. Add it with --allow-host.'})
+            if not host_ok(self.headers.get('Host')):
+                return self._json(421, {'error': 'Unrecognized Host header. Start the server with --allow-host NAME.'})
             path = self.path.split('?', 1)[0]
+            if path == '/api/auth':
+                return self._json(200, self._auth_state())
             if path.startswith('/api/'):
-                # With a token set, everything under /api needs it: logs are private.
-                if token and not self._authorized():
-                    return self._json(401, {'error': 'Token required.', 'info': {'controls': True, 'locked': True}})
+                if not self._signed_in():
+                    return self._json(401, {'error': 'Sign in first.', 'auth': self._auth_state()})
                 if path == '/api/status':
                     snap = dict(snapshots.get())
                     snap['actions'] = controller.state()
                     snap['server'] = self._info()
+                    snap['auth'] = self._auth_state()
                     return self._json(200, snap)
                 return self._json(404, {'error': 'Not found.'})
-            if path in ('/snapshot.json',) or path.endswith('.py'):
+            if path.endswith('.py'):
                 return self._json(404, {'error': 'Not found.'})
             return super().do_GET()
 
         def do_HEAD(self):
-            return self.do_GET() if self._host_ok() else self._json(421, {})
+            return self.do_GET() if host_ok(self.headers.get('Host')) else self._json(421, {})
+
+        # ---- POST ----
+        def _body(self):
+            if not self.headers.get('Content-Type', '').startswith('application/json'):
+                return None, 'Send JSON.'
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:
+                return None, 'Bad request body.'
+            try:
+                body = json.loads(self.rfile.read(length) or b'{}')
+            except ValueError:
+                return None, 'Bad request body.'
+            return (body, None) if isinstance(body, dict) else (None, 'Bad request body.')
 
         def do_POST(self):
-            if not self._host_ok():
+            if not host_ok(self.headers.get('Host')):
                 return self._json(421, {'error': 'Unrecognized Host header.'})
             origin = self.headers.get('Origin')
             if origin and origin.split('://', 1)[-1] != self.headers.get('Host'):
                 return self._json(403, {'error': 'Cross-origin request refused.'})
-            if self.path != '/api/action':
-                return self._json(404, {'error': 'Not found.'})
-            if not token:
-                return self._json(403, {'error': 'Controls are off. Set MIKA_DASHBOARD_TOKEN on the server to turn them on.'})
-            if not self._authorized():
-                return self._json(401, {'error': 'Wrong or missing token.'})
-            if not self.headers.get('Content-Type', '').startswith('application/json'):
-                return self._json(415, {'error': 'Send JSON.'})
-            length = int(self.headers.get('Content-Length') or 0)
-            if length <= 0 or length > MAX_BODY:
-                return self._json(400, {'error': 'Bad request body.'})
-            try:
-                name = json.loads(self.rfile.read(length)).get('action')
-            except (ValueError, AttributeError):
-                return self._json(400, {'error': 'Bad request body.'})
+            body, err = self._body()
+            if err:
+                return self._json(415 if err == 'Send JSON.' else 400, {'error': err})
+            route = {'/api/login': self._login, '/api/logout': self._logout, '/api/password': self._password,
+                     '/api/password/remove': self._remove_password, '/api/setup/skip': self._skip_setup,
+                     '/api/action': self._action}.get(self.path)
+            return route(body) if route else self._json(404, {'error': 'Not found.'})
+
+        def _ip(self):
+            return self.client_address[0]
+
+        def _login(self, body):
+            if not auth.enabled:
+                return self._json(400, {'error': 'No password is set.'})
+            if auth.locked_out(self._ip()):
+                return self._json(429, {'error': 'Too many tries. Wait a few minutes.'})
+            if not auth.check(body.get('username'), body.get('password')):
+                auth.note_failure(self._ip())
+                time.sleep(1)  # slows guessing
+                return self._json(401, {'error': 'Wrong username or password.'})
+            auth.clear_failures(self._ip())
+            return self._json(200, {'ok': True}, cookie=self._cookie(bool(body.get('remember'))))
+
+        def _logout(self, body):
+            return self._json(200, {'ok': True}, cookie=self._clear_cookie())
+
+        def _current_ok(self, body):
+            """Changing or removing a password needs the current one too."""
+            if not self._signed_in():
+                return 'Sign in first.'
+            if auth.locked_out(self._ip()):
+                return 'Too many tries. Wait a few minutes.'
+            if not auth.check(auth.username, body.get('current', '')):
+                auth.note_failure(self._ip())
+                time.sleep(1)
+                return 'Your current password is wrong.'
+            return None
+
+        def _password(self, body):
+            if auth.enabled:
+                err = self._current_ok(body)
+                if err:
+                    return self._json(401, {'error': err})
+            username, password = body.get('username'), body.get('password')
+            err = auth.validate(username, password)
+            if err:
+                return self._json(400, {'error': err})
+            auth.set_password(username, password)
+            return self._json(200, {'ok': True}, cookie=self._cookie(bool(body.get('remember', True))))
+
+        def _remove_password(self, body):
+            if not auth.enabled:
+                return self._json(200, {'ok': True})
+            err = self._current_ok(body)
+            if err:
+                return self._json(401, {'error': err})
+            auth.remove_password()
+            return self._json(200, {'ok': True}, cookie=self._clear_cookie())
+
+        def _skip_setup(self, body):
+            if not auth.enabled:
+                auth.finish_setup()
+            return self._json(200, {'ok': True})
+
+        def _action(self, body):
+            if not self._signed_in():
+                return self._json(401, {'error': 'Sign in first.'})
+            name = body.get('action')
             if name not in ACTIONS:
                 return self._json(400, {'error': 'Unknown action.'})
-            if name in ('fetch', 'pull', 'pull-restart') and not args.repo:
-                return self._json(400, {'error': 'Start the server with --repo to use Git actions.'})
+            if name not in controller.available():
+                return self._json(400, {'error': 'That action isn’t available with this setup.'})
             record, busy = controller.start(name)
             if busy:
                 return self._json(409, {'error': busy})
@@ -246,51 +403,70 @@ def make_handler(args, token, controller, snapshots):
     return Handler
 
 
-def is_loopback(host):
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return host == 'localhost'
+def detect(unit, user=False):
+    """Read the bot's folder and node binary from its systemd unit, without touching the bot."""
+    r = collect.systemctl('show', unit, '-p', 'WorkingDirectory', '-p', 'ExecStart', user=user)
+    props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line) if r and r.returncode == 0 else {}
+    wd = props.get('WorkingDirectory', '').lstrip('!-')
+    m = re.search(r'path=(\S+)', props.get('ExecStart', ''))
+    return (pathlib.Path(wd) if wd and wd != '~' else None), (m.group(1) if m else None)
+
+
+def lan_addresses():
+    r = collect.run('hostname', '-I', timeout=3)
+    return [a for a in (r.stdout.split() if r and r.returncode == 0 else []) if ':' not in a][:3]
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--unit', default='mika.service', help='systemd unit that runs Mika')
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--unit', default='mika.service', help='systemd unit that runs Mika (default: mika.service)')
     p.add_argument('--user-unit', action='store_true', help='Mika runs as a systemd --user service (no sudo needed)')
-    p.add_argument('--repo', type=pathlib.Path, help='Path to the Mika checkout, for Git details and pulls')
-    p.add_argument('--telemetry', type=pathlib.Path, help="Path to the bot's MIKA_TELEMETRY_FILE (default: REPO/telemetry.json)")
-    p.add_argument('--bind', default='127.0.0.1')
+    p.add_argument('--repo', type=pathlib.Path, help="Path to the Mika checkout (default: read from the unit's WorkingDirectory)")
+    p.add_argument('--npm', help="Path to npm (default: next to the unit's node, or on PATH)")
+    p.add_argument('--bind', default='0.0.0.0', help='Address to listen on (default: 0.0.0.0, every interface). Use 127.0.0.1 for this machine only.')
     p.add_argument('--port', type=int, default=4173)
-    p.add_argument('--token-file', type=pathlib.Path, help='File holding the control token (instead of MIKA_DASHBOARD_TOKEN)')
-    p.add_argument('--allow-host', action='append', help='Extra Host header to accept, e.g. mika-pi.local:4173')
+    p.add_argument('--data-dir', type=pathlib.Path, default=ROOT / 'data', help='Where the login settings are kept')
+    p.add_argument('--allow-host', action='append', help='Extra host name to accept, e.g. mika.example.lan (IP addresses and this machine\'s name always work)')
     p.add_argument('--any-host', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--no-sudo', action='store_true', help='Call systemctl directly (when running as root or with polkit rules)')
+    p.add_argument('--reset-password', action='store_true', help='Remove the dashboard password and exit')
     p.add_argument('--verbose', action='store_true')
     args = p.parse_args()
 
+    auth = auth_mod.Auth(args.data_dir / 'auth.json')
+    if args.reset_password:
+        auth.remove_password()
+        print('Password removed. Open the dashboard to set a new one.')
+        return
+
     if not collect.UNIT_RE.fullmatch(args.unit):
         p.error('Use an explicit systemd .service unit name.')
+    wd, node = detect(args.unit, args.user_unit)
+    if args.repo is None and wd and (wd / '.git').exists():
+        args.repo = wd
     if args.repo:
         args.repo = args.repo.resolve()
         if not (args.repo / '.git').exists():
             p.error(f'{args.repo} is not a Git checkout.')
-    if args.telemetry is None and args.repo:
-        args.telemetry = args.repo / 'telemetry.json'
-
-    token = (args.token_file.read_text().strip() if args.token_file else os.environ.get('MIKA_DASHBOARD_TOKEN', '').strip())
-    if token and len(token) < 16:
-        p.error('Use a token of at least 16 characters, e.g. python3 -c "import secrets;print(secrets.token_urlsafe(24))"')
-    if not is_loopback(args.bind) and not token:
-        p.error('Refusing to listen beyond this machine without a token. Set MIKA_DASHBOARD_TOKEN.')
+    # Use the same Node.js the bot runs with (nvm installs aren't on the service's PATH).
+    if not args.npm and node and pathlib.Path(node).name == 'npm':
+        args.npm = node
+    elif not args.npm and node and pathlib.Path(node).name == 'node' and (pathlib.Path(node).parent / 'npm').exists():
+        args.npm = str(pathlib.Path(node).parent / 'npm')
+    args.npm = args.npm or shutil.which('npm')
+    args.node = node if node and pathlib.Path(node).name == 'node' else (str(pathlib.Path(args.npm).parent / 'node') if args.npm else shutil.which('node'))
 
     sudo = not (args.user_unit or args.no_sudo or os.geteuid() == 0)
     snapshots = Snapshots(args)
-    controller = Controller(args.unit, args.repo, args.user_unit, sudo, shutil.which('npm'), snapshots.invalidate)
-    handler = make_handler(args, token, controller, snapshots)
+    controller = Controller(args.unit, args.repo, args.user_unit, sudo, args.npm, snapshots.invalidate)
+    handler = make_handler(args, auth, controller, snapshots)
     family = socket.AF_INET6 if ':' in args.bind else socket.AF_INET
     server_class = type('Server', (http.server.ThreadingHTTPServer,), {'address_family': family, 'daemon_threads': True})
     httpd = server_class((args.bind, args.port), handler)
-    print(f'Mika Control Room on http://{args.bind}:{args.port}/ · unit {args.unit} · controls {"on" if token else "off (no token)"}', flush=True)
+    where = [f'http://{a}:{args.port}/' for a in (lan_addresses() if args.bind in ('0.0.0.0', '::') else [args.bind])]
+    print(f'Mika Control Room · unit {args.unit} · repo {args.repo or "not found"} · npm {args.npm or "not found"}', flush=True)
+    print('Open ' + ' or '.join(where or [f'http://127.0.0.1:{args.port}/']) +
+          (' · password on' if auth.enabled else ' · no password yet: set one in the dashboard'), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
