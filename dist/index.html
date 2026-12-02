@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#1f1e1d" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="Standalone read-only operations console for the Mika Discord bot.">
+  <meta name="description" content="Control room for the Mika Discord bot: status, controls, logs, and Git.">
   <title>Mika Control Room</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23c96442' d='M12 1.5c.6 4.9 2.7 7.6 7.5 8.4.6.1.6 1 0 1.1-4.8.8-6.9 3.5-7.5 8.4-.1.6-1 .6-1.1 0-.6-4.9-2.7-7.6-7.5-8.4-.6-.1-.6-1 0-1.1 4.8-.8 6.9-3.5 7.5-8.4.1-.6 1-.6 1.1 0Z'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
-  <script>try{var t=localStorage.getItem('mika-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}</script>
+  <script src="theme.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -24,15 +24,13 @@
       <nav aria-label="Dashboard">
         <a href="#overview" data-page="overview"><i data-icon="overview"></i>Overview</a>
         <a href="#commands" data-page="commands"><i data-icon="commands"></i>Commands</a>
-        <a href="#connections" data-page="connections"><i data-icon="connections"></i>Connections</a>
-        <a href="#database" data-page="database"><i data-icon="database"></i>Database</a>
         <a href="#logs" data-page="logs"><i data-icon="logs"></i>Logs &amp; incidents</a>
-        <a href="#host" data-page="host"><i data-icon="host"></i>Host &amp; releases</a>
-        <a href="#settings" data-page="settings"><i data-icon="settings"></i>Data &amp; settings</a>
+        <a href="#system" data-page="system"><i data-icon="host"></i>System &amp; Git</a>
+        <a href="#settings" data-page="settings"><i data-icon="settings"></i>Settings</a>
       </nav>
       <div class="side-foot">
         <span class="side-avatar" aria-hidden="true">M</span>
-        <div><strong>Mika Discord bot</strong><small>Standalone · Read-only</small></div>
+        <div><strong>Mika Discord bot</strong><small id="side-status">Connecting…</small></div>
       </div>
     </aside>
     <div class="scrim" id="scrim" hidden></div>
@@ -43,19 +41,25 @@
           <div class="crumb"><span>Mika</span><span class="slash" aria-hidden="true">/</span><strong id="crumb">Overview</strong></div>
         </div>
         <div class="top-tools">
-          <span class="mode" id="mode">Demo data</span>
+          <span class="mode" id="mode">Connecting</span>
+          <button class="icon-button" id="refresh" type="button" aria-label="Refresh now" title="Refresh now"></button>
           <button class="icon-button" id="theme" type="button" aria-label="Toggle color theme" title="Toggle color theme"></button>
-          <button class="icon-button" id="import" type="button" aria-label="Import a snapshot" title="Import a snapshot"></button>
-          <input type="file" id="file" accept=".json,.jsonl,.log,.txt" hidden>
         </div>
       </header>
       <main id="main" tabindex="-1"></main>
-      <footer><span>Mika Control Room</span><span id="source-footer">Example telemetry · Not connected to Mika</span></footer>
+      <footer><span>Mika Control Room</span><span id="source-footer">Connecting to the Mika server…</span></footer>
     </div>
   </div>
   <dialog id="detail" aria-labelledby="detail-title">
     <div id="dialog-body"></div>
     <form method="dialog"><button class="btn">Close</button></form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-body"></p>
+      <div class="dialog-actions"><button class="btn" value="cancel">Cancel</button><button class="btn primary" id="confirm-ok" value="ok">Confirm</button></div>
+    </form>
   </dialog>
   <div id="toast" role="status" aria-live="polite"></div>
 </body>
